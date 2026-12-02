@@ -10,10 +10,14 @@
 //     during the liquid part of the day (08:00-21:30 UTC: European
 //     morning through the US close) and never into an asset already up
 //     more than 175 bps on the window (late chases have poor reward for
-//     a 300 bps trail). When several assets signal together, cash goes
+//     a 330 bps trail). When several assets signal together, cash goes
 //     to the strongest momentum first.
-//   size: $430 for NVDAX/TSLAX, $280 for QQQX/SPYX (weight cap is 50%).
-//   exit: trailing stop from the peak close (300/240/120 bps), a hard
+//   size: $485 for NVDAX/TSLAX, $280 for QQQX/SPYX (weight cap is 50%:
+//     the singles run near it because their trends are the ones that
+//     pay — sizing them up lifts the right tail of the day's PnL
+//     distribution at the same win rate, which is what a PnL-ranked
+//     single-day final rewards).
+//   exit: trailing stop from the peak close (330/240/120 bps), a hard
 //     stop on return vs cost (90/75/40 bps), or 600 bars held (the hold
 //     cap also bounds how long a position can block the pacing churn
 //     and tie up cash). A stop exit cools the asset down for 180 bars.
@@ -61,8 +65,8 @@ const SESSION_END_MIN = 21 * 60 + 30; // 21:30 UTC
 
 interface AssetParams { gate: number; size: bigint; trail: number; stop: number }
 const PARAMS: Record<string, AssetParams> = {
-  NVDAX: { gate: 40, size: 430n * USDC, trail: 300, stop: 90 },
-  TSLAX: { gate: 40, size: 430n * USDC, trail: 240, stop: 75 },
+  NVDAX: { gate: 40, size: 485n * USDC, trail: 330, stop: 90 },
+  TSLAX: { gate: 40, size: 485n * USDC, trail: 240, stop: 75 },
   QQQX: { gate: 80, size: 280n * USDC, trail: 120, stop: 40 },
   SPYX: { gate: 80, size: 280n * USDC, trail: 120, stop: 40 },
 };
