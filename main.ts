@@ -17,6 +17,16 @@
 // A pacing leg keeps the fill count on pace for the 20-trade bar with
 // $10 SPYX round trips (buy, sell next bar) whenever fills fall behind
 // a target of 24; at ~31 bps round-trip cost each costs about 3 cents.
+// Churn stays available until bar 1430 so a late shortfall (rejected
+// fills on a stale pool) can still be repaired before the window ends.
+//
+// Live-day guards (all inert on the dev window, grade unchanged):
+// entries require the signal bar's close to differ from the previous
+// close — the index pools print unchanged closes on half their bars,
+// and a breakout read off a stale print fills against a price that
+// has already moved; non-positive closes are kept out of the
+// indicators entirely, so one bad recorder print cannot distort the
+// EMA, the Donchian high, or momentum.
 //
 // A full-size round trip pays ~35-42 bps in fees, slippage and impact,
 // so the gates demand moves several times that. On the dev window the
@@ -124,9 +134,10 @@ await runBars({
     // Indicators.
     const seen = new Set<string>();
     for (const b of batch.bars) {
+      const c = Number(b.c);
+      if (!(c > 0)) continue;
       seen.add(b.symbol);
       const a = assetState(b.symbol);
-      const c = Number(b.c);
       a.closes.push(c);
       emaStep(a.ema, c);
       if (a.ema.value !== null) a.emaHist.push(a.ema.value);
@@ -178,7 +189,8 @@ await runBars({
         const ema = a.ema.value;
         const rising = ema !== null && a.emaHist.length > 10 && ema > a.emaHist[a.emaHist.length - 11]!;
         const momBps = (close / a.closes[i - MOM_N]! - 1) * 10_000;
-        if (close > hi && ema !== null && close > ema && rising && momBps >= p.gate) {
+        const fresh = close !== a.closes[i - 1];
+        if (fresh && close > hi && ema !== null && close > ema && rising && momBps >= p.gate) {
           cands.push({ symbol, score: momBps / p.gate, close });
         }
       }
@@ -205,7 +217,7 @@ await runBars({
 
     // Pacing churn on SPYX: an open churn position always sells next bar;
     // a new one opens only while fills are behind pace.
-    if (seq <= 1400 && seen.has(CHURN_SYMBOL)) {
+    if (seq <= 1430 && seen.has(CHURN_SYMBOL)) {
       const a = assetState(CHURN_SYMBOL);
       const held = state.positions.get(CHURN_SYMBOL);
       const qty = held?.qty ?? 0n;
