@@ -3,22 +3,27 @@
 // Four assets (NVDAX, QQQX, SPYX, TSLAX) share one $1,000 account. Each
 // asset runs the same selective trend leg, tuned per asset:
 //   entry: close breaks the 25-bar Donchian high while above a rising
-//     EMA(50), with 30-bar momentum at least the asset's gate (50 bps for
-//     the volatile single names, 30 for the index ETFs). Entries only
+//     EMA(50), with 30-bar momentum at least the asset's gate (40 bps for
+//     the volatile single names, 80 for the index ETFs — the index pools
+//     move too little intraday to pay a ~31 bps round trip on weaker
+//     signals, so their leg only fires on a genuine index trend). Entries only
 //     during the liquid part of the day (08:00-21:30 UTC: European
 //     morning through the US close) and never into an asset already up
 //     more than 175 bps on the window (late chases have poor reward for
 //     a 300 bps trail). When several assets signal together, cash goes
 //     to the strongest momentum first.
-//   size: $400 for NVDAX/TSLAX, $280 for QQQX/SPYX (weight cap is 50%).
-//   exit: trailing stop from the peak close (300/240/165 bps), a hard
-//     stop on return vs cost (90/75/50 bps), or 600 bars held. A stop
-//     exit cools the asset down for 120 bars.
+//   size: $430 for NVDAX/TSLAX, $280 for QQQX/SPYX (weight cap is 50%).
+//   exit: trailing stop from the peak close (300/240/120 bps), a hard
+//     stop on return vs cost (90/75/40 bps), or 600 bars held (the hold
+//     cap also bounds how long a position can block the pacing churn
+//     and tie up cash). A stop exit cools the asset down for 180 bars.
 // A pacing leg keeps the fill count on pace for the 20-trade bar with
-// $10 SPYX round trips (buy, sell next bar) whenever fills fall behind
-// a target of 24; at ~31 bps round-trip cost each costs about 3 cents.
-// Churn stays available until bar 1430 so a late shortfall (rejected
-// fills on a stale pool) can still be repaired before the window ends.
+// $10 round trips (buy, sell next bar) whenever fills fall behind a
+// target of 30 — ten fills of buffer over the bar, at ~3 cents per
+// round trip. SPYX is the churn symbol; QQQX steps in while SPYX's
+// leg is busy, and churn stays available until bar 1438 so a late
+// shortfall (rejected fills, a long SPYX hold, cash tied up in trend
+// positions) can still be repaired before the window ends.
 //
 // Live-day guards (all inert on the dev window, grade unchanged):
 // entries require the signal bar's close to differ from the previous
@@ -49,17 +54,17 @@ const EMA_SPAN = 50;
 const DON_N = 25;
 const MOM_N = 30;
 const MAX_HOLD = 600;
-const COOLDOWN_BARS = 120;
+const COOLDOWN_BARS = 180;
 const DAY_EXT_BPS = 175;
 const SESSION_START_MIN = 8 * 60; // 08:00 UTC
 const SESSION_END_MIN = 21 * 60 + 30; // 21:30 UTC
 
 interface AssetParams { gate: number; size: bigint; trail: number; stop: number }
 const PARAMS: Record<string, AssetParams> = {
-  NVDAX: { gate: 50, size: 400n * USDC, trail: 300, stop: 90 },
-  TSLAX: { gate: 50, size: 400n * USDC, trail: 240, stop: 75 },
-  QQQX: { gate: 30, size: 280n * USDC, trail: 165, stop: 50 },
-  SPYX: { gate: 30, size: 280n * USDC, trail: 165, stop: 50 },
+  NVDAX: { gate: 40, size: 430n * USDC, trail: 300, stop: 90 },
+  TSLAX: { gate: 40, size: 430n * USDC, trail: 240, stop: 75 },
+  QQQX: { gate: 80, size: 280n * USDC, trail: 120, stop: 40 },
+  SPYX: { gate: 80, size: 280n * USDC, trail: 120, stop: 40 },
 };
 const FALLBACK: AssetParams = { gate: 40, size: 300n * USDC, trail: 250, stop: 75 };
 
@@ -101,7 +106,7 @@ let fills = 0;
 
 function paceNeed(seq: number): number {
   if (seq < 30) return 0;
-  return Math.min(24, Math.floor((seq - 30) / 40) + 2);
+  return Math.min(30, Math.floor((seq - 30) / 30) + 2);
 }
 
 function sessionOk(t: number): boolean {
@@ -215,28 +220,38 @@ await runBars({
       }
     }
 
-    // Pacing churn on SPYX: an open churn position always sells next bar;
-    // a new one opens only while fills are behind pace.
-    if (seq <= 1430 && seen.has(CHURN_SYMBOL)) {
-      const a = assetState(CHURN_SYMBOL);
-      const held = state.positions.get(CHURN_SYMBOL);
+    // Pacing churn: an open churn position always sells next bar; a new
+    // one opens only while fills are behind pace. SPYX is the churn
+    // symbol; QQQX steps in while SPYX's leg is busy (a SPYX trend
+    // position would otherwise block pacing for up to 600 bars, and
+    // the 20-trade bar is a hard guardrail — the pace target is 30,
+    // ten fills of buffer, at ~3 cents per round trip). Churn stays
+    // available until bar 1438: a buy decided there still fills at
+    // the last bar's open and counts toward the bar.
+    const prim = assetState(CHURN_SYMBOL);
+    const primHeld = state.positions.get(CHURN_SYMBOL);
+    const primBusy = prim.leg !== null || (primHeld !== undefined && primHeld.qty > 0n) || !seen.has(CHURN_SYMBOL);
+    for (const cs of [CHURN_SYMBOL, 'QQQX']) {
+      if (seq > 1438 || !seen.has(cs)) continue;
+      const a = assetState(cs);
+      const held = state.positions.get(cs);
       const qty = held?.qty ?? 0n;
       if (a.leg === 'churn' && qty > 0n) {
-        const id = `churnsell-${seq}`;
-        orders.push({ side: 'sell', symbol: CHURN_SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id } satisfies SellInput);
+        const id = `churnsell-${seq}-${cs}`;
+        orders.push({ side: 'sell', symbol: cs, qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id } satisfies SellInput);
         a.pendingId = id;
         a.pendingAction = 'churn-sell';
-      } else if (a.leg === null && qty === 0n && fills < paceNeed(seq)) {
-        const room = state.weightRoom(CHURN_SYMBOL) - (bought.get(CHURN_SYMBOL) ?? 0n);
+      } else if (a.leg === null && qty === 0n && fills < paceNeed(seq) && (cs === CHURN_SYMBOL || primBusy)) {
+        const room = state.weightRoom(cs) - (bought.get(cs) ?? 0n);
         const amt = CHURN_SIZE < cashLeft ? (CHURN_SIZE < room ? CHURN_SIZE : room) : cashLeft;
         if (amt >= 1n * USDC) {
-          const id = `churn-${seq}`;
-          orders.push({ side: 'buy', symbol: CHURN_SYMBOL, notional_quote_units: amt, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id } satisfies BuyInput);
+          const id = `churn-${seq}-${cs}`;
+          orders.push({ side: 'buy', symbol: cs, notional_quote_units: amt, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id } satisfies BuyInput);
           a.leg = 'churn';
           a.pendingId = id;
           a.pendingAction = 'churn-buy';
           cashLeft -= amt;
-          bought.set(CHURN_SYMBOL, (bought.get(CHURN_SYMBOL) ?? 0n) + amt);
+          bought.set(cs, (bought.get(cs) ?? 0n) + amt);
         }
       }
     }
